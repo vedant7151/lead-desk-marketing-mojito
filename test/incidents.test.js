@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { startTestServer } from './helpers.js';
+import { startTestServer, addUser } from './helpers.js';
 import { openDb, migrate } from '../server/db.js';
 import { createApp } from '../server/app.js';
 import { createMailer } from '../server/lib/mailer.js';
@@ -87,5 +88,51 @@ test('leadsToday persists across API instances and reflects the current IST day'
   } finally {
     await new Promise((r) => serverA.close(r));
     await new Promise((r) => serverB.close(r));
+  }
+});
+
+// Problem 5: Notes created before migration 003 had content left NULL because of WHERE content IS NOT NULL.
+test('migration backfills notes.content from notes.body without overwriting existing content', async () => {
+  const db = openDb(':memory:');
+  const migDir = join(ROOT, 'server', 'migrations');
+  // Simulate production history: 001 & 002 ran, notes existed, then 003 ran.
+  db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+  for (const file of ['001_init.sql', '002_notes.sql']) {
+    db.exec(readFileSync(join(migDir, file), 'utf8'));
+    db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(file, '2026-03-01T00:00:00.000Z');
+  }
+  addUser(db, { id: 1, role: 'admin', team: 'sales' });
+  const leadId = Number(
+    db.prepare('INSERT INTO leads (name, email, message, team) VALUES (?, ?, ?, ?)').run(
+      'Priya', 'priya@mail.example', 'Need quote', 'sales',
+    ).lastInsertRowid,
+  );
+  db.prepare('INSERT INTO notes (lead_id, author_id, body) VALUES (?, ?, ?)').run(
+    leadId, 1, 'Called client, send proposal',
+  );
+  db.exec(readFileSync(join(migDir, '003_notes_content.sql'), 'utf8'));
+  db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(
+    '003_notes_content.sql', '2026-03-05T00:00:00.000Z',
+  );
+  // A newer note already has content populated and must not be overwritten.
+  db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)').run(
+    leadId, 1, 'old text', 'kept content',
+  );
+
+  // Run pending migrations (does NOT re-run 001..003).
+  migrate(db);
+
+  const app = createApp({ db, mailer: createMailer(db, { delayMs: 0 }) });
+  const server = await new Promise((r) => { const s = app.listen(0, () => r(s)); });
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const res = await fetch(`${base}/api/leads/${leadId}`, { headers: { 'x-user-id': '1' } });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.notes.length, 2);
+    assert.equal(body.notes[0].text, 'Called client, send proposal');
+    assert.equal(body.notes[1].text, 'kept content');
+  } finally {
+    await new Promise((r) => server.close(r));
   }
 });
