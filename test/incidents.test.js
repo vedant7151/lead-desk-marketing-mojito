@@ -136,3 +136,50 @@ test('migration backfills notes.content from notes.body without overwriting exis
     await new Promise((r) => server.close(r));
   }
 });
+
+// Problem 3: GET /api/leads must avoid N+1 queries (each query is a ~10ms network round trip in production).
+test('GET /api/leads loads owner names and note counts without N+1 queries', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+  addUser(t.db, { id: 2, role: 'member', team: 'sales' });
+
+  const insertLead = t.db.prepare(
+    'INSERT INTO leads (name, email, message, team, owner_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  );
+  const insertNote = t.db.prepare(
+    'INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)',
+  );
+  for (let i = 0; i < 100; i++) {
+    const owner = i % 2 === 0 ? 2 : null;
+    const created = new Date(Date.UTC(2026, 2, 10, 0, i)).toISOString();
+    const leadId = Number(insertLead.run(`Lead ${i}`, `l${i}@mail.example`, 'Hi', 'sales', owner, created).lastInsertRowid);
+    for (let n = 0; n < i % 3; n++) {
+      insertNote.run(leadId, 2, `Note ${n}`, `Note ${n}`);
+    }
+  }
+
+  let queries = 0;
+  const origPrepare = t.db.prepare.bind(t.db);
+  t.db.prepare = (sql) => {
+    queries += 1;
+    return origPrepare(sql);
+  };
+
+  try {
+    const res = await t.request('/api/leads', { userId: 1 });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.length, 100);
+    assert.equal(queries, 2, `expected 2 queries (auth + leads list), got ${queries}`);
+
+    // Results are ordered newest-first: Lead 99 (unassigned, 0 notes), Lead 98 (owner User 2, 2 notes).
+    const lead99 = res.body.find((l) => l.name === 'Lead 99');
+    const lead98 = res.body.find((l) => l.name === 'Lead 98');
+    assert.equal(lead99.owner_name, null);
+    assert.equal(lead99.notes_count, 0);
+    assert.equal(lead98.owner_name, 'User 2');
+    assert.equal(lead98.notes_count, 2);
+  } finally {
+    t.db.prepare = origPrepare;
+    await t.close();
+  }
+});
