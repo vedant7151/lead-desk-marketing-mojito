@@ -235,3 +235,44 @@ test('managers can only list, view, and comment on leads in their own team', asy
     await t.close();
   }
 });
+
+// Problem 6: Double-taps/retries with the same submission_id must not create duplicate leads or emails.
+test('duplicate submission_id requests (concurrent and sequential) create one lead and send one email', async () => {
+  const t = await startTestServer();
+  const payload = {
+    name: 'Ravi Kumar',
+    email: 'ravi@mail.example',
+    message: 'Interested in SEO',
+    submission_id: 'sub-uuid-1234',
+  };
+
+  try {
+    const [r1, r2] = await Promise.all([
+      t.request('/api/leads', { method: 'POST', body: payload }),
+      t.request('/api/leads', { method: 'POST', body: payload }),
+    ]);
+
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+    assert.deepEqual([r1.status, r2.status].sort(), [200, 201]);
+    assert.equal(r1.body.id, r2.body.id);
+
+    // A later retry with the same submission_id is also idempotent.
+    const r3 = await t.request('/api/leads', { method: 'POST', body: payload });
+    assert.equal(r3.status, 200);
+    assert.equal(r3.body.id, r1.body.id);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+    // Multiple requests without submission_id are still allowed (partial unique index).
+    const noSid = { name: 'Other', email: 'other@mail.example', message: 'Hi' };
+    const n1 = await t.request('/api/leads', { method: 'POST', body: noSid });
+    const n2 = await t.request('/api/leads', { method: 'POST', body: noSid });
+    assert.equal(n1.status, 201);
+    assert.equal(n2.status, 201);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 3);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 3);
+  } finally {
+    await t.close();
+  }
+});
