@@ -1,13 +1,18 @@
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const SALES_HEAD = 'sales-head@leaddesk.example';
 
-// The daily summary covers "yesterday" in India (IST).
-export function digestWindow(now = new Date()) {
-  const ymd = new Date(now.getTime() - 24 * 60 * 60 * 1000 + IST_OFFSET_MS).toISOString().slice(0, 10);
+// Returns the UTC start/end timestamps covering the IST calendar day of `date`.
+export function istDayWindow(date = new Date()) {
+  const ymd = new Date(date.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
   // Parse with explicit IST offset so the window is identical regardless of server TZ.
   const start = new Date(`${ymd}T00:00:00.000+05:30`);
   const end = new Date(`${ymd}T23:59:59.999+05:30`);
   return { ymd, start, end };
+}
+
+// The daily summary covers "yesterday" in India (IST).
+export function digestWindow(now = new Date()) {
+  return istDayWindow(new Date(now.getTime() - 24 * 60 * 60 * 1000));
 }
 
 export async function runDigest(db, mailer, now = new Date()) {
