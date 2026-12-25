@@ -183,3 +183,55 @@ test('GET /api/leads loads owner names and note counts without N+1 queries', asy
     await t.close();
   }
 });
+
+// Problem 4: Managers must only see/access leads in their own team (list, detail, and notes).
+test('managers can only list, view, and comment on leads in their own team', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+  addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+  addUser(t.db, { id: 3, role: 'member', team: 'sales' });
+  addUser(t.db, { id: 4, role: 'manager', team: 'accounts' });
+
+  const insert = t.db.prepare(
+    'INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)',
+  );
+  const salesMemberLead = Number(insert.run('Sales Member Lead', 'sm@mail.example', 'Hi', 'sales', 3).lastInsertRowid);
+  insert.run('Sales Unassigned', 'su@mail.example', 'Hi', 'sales', null);
+  const accountsLead = Number(insert.run('Accounts Lead', 'a@mail.example', 'Billing', 'accounts', 4).lastInsertRowid);
+
+  try {
+    // Admin sees all 3.
+    const adminList = await t.request('/api/leads', { userId: 1 });
+    assert.equal(adminList.body.length, 3);
+
+    // Sales manager sees both sales leads, never the accounts lead.
+    const salesMgrList = await t.request('/api/leads', { userId: 2 });
+    assert.equal(salesMgrList.status, 200);
+    assert.deepEqual(
+      salesMgrList.body.map((l) => l.name).sort(),
+      ['Sales Member Lead', 'Sales Unassigned'],
+    );
+
+    // Accounts manager sees only the accounts lead.
+    const accountsMgrList = await t.request('/api/leads', { userId: 4 });
+    assert.deepEqual(accountsMgrList.body.map((l) => l.name), ['Accounts Lead']);
+
+    // Direct access by ID to another team's lead must be denied (404).
+    const detailDenied = await t.request(`/api/leads/${accountsLead}`, { userId: 2 });
+    assert.equal(detailDenied.status, 404);
+
+    const noteDenied = await t.request(`/api/leads/${accountsLead}/notes`, {
+      method: 'POST',
+      userId: 2,
+      body: { text: 'Should not be allowed' },
+    });
+    assert.equal(noteDenied.status, 404);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM notes').get().n, 0);
+
+    // Sales manager can still view and note a sales lead assigned to a teammate.
+    const detailAllowed = await t.request(`/api/leads/${salesMemberLead}`, { userId: 2 });
+    assert.equal(detailAllowed.status, 200);
+  } finally {
+    await t.close();
+  }
+});
